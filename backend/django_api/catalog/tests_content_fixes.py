@@ -3,9 +3,10 @@ from django.test import TestCase
 from catalog.content_fixes import (
     apply_copy_fixes,
     load_pairs,
+    swap_photos,
     unpublish_demo_banners,
 )
-from catalog.models import Banner, Product
+from catalog.models import Banner, Product, ProductPhoto
 
 
 class DemoBannersTests(TestCase):
@@ -52,3 +53,29 @@ class CopyFixesTests(TestCase):
             self.assertNotEqual(x["old"], x["new"])
             # new не содержит old — иначе повторный прогон правил бы снова
             self.assertNotIn(x["old"], x["new"])
+
+
+class SwapPhotosTests(TestCase):
+    ROWS = [{
+        "old": {"image": "uploads/photos/a.webp", "card": "uploads/photos/a-c.webp",
+                "thumb": "uploads/photos/a-t.webp", "fit": {"bg": "#efefef"}},
+        "new": {"image": "uploads/photos/w.webp", "card": "uploads/photos/w-c.webp",
+                "thumb": "uploads/photos/w-t.webp", "fit": {"bg": "#ffffff"}},
+    }]
+
+    def test_swap_is_idempotent_reversible_and_skips_replaced(self):
+        mine = ProductPhoto.objects.create(model_key="anta|x", image="uploads/photos/a.webp",
+                                           card="uploads/photos/a-c.webp",
+                                           thumb="uploads/photos/a-t.webp", fit={"bg": "#efefef"})
+        owners = ProductPhoto.objects.create(model_key="anta|y", image="uploads/photos/own.webp")
+        self.assertEqual(swap_photos(ProductPhoto, self.ROWS), 1)
+        mine.refresh_from_db()
+        self.assertEqual((mine.image.name, mine.card.name, mine.thumb.name, mine.fit),
+                         ("uploads/photos/w.webp", "uploads/photos/w-c.webp",
+                          "uploads/photos/w-t.webp", {"bg": "#ffffff"}))
+        self.assertEqual(swap_photos(ProductPhoto, self.ROWS), 0)       # повторно — ничего
+        owners.refresh_from_db()
+        self.assertEqual(owners.image.name, "uploads/photos/own.webp")  # чужое не тронуто
+        self.assertEqual(swap_photos(ProductPhoto, self.ROWS, reverse=True), 1)
+        mine.refresh_from_db()
+        self.assertEqual(mine.image.name, "uploads/photos/a.webp")

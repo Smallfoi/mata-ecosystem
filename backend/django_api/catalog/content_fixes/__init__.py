@@ -56,3 +56,21 @@ def apply_copy_fixes(Product, pairs: list[dict]) -> int:
         p.save(update_fields=["description", "overrides"])
         changed += 1
     return changed
+
+
+# Фото кроссовок ANTA на единый белый фон (владелец 07.12.2026, вариант «А»).
+# Товар вырезан нейросетью на ПК (на проде не хватает памяти — PITFALLS), пиксели
+# товара не перерисованы. Готовые файлы всех трёх размеров уже лежат в хранилище
+# под новыми именами; здесь меняются только ссылки снимков. Старые файлы не
+# удаляются — откат той же миграцией назад.
+def swap_photos(ProductPhoto, rows: list[dict], reverse: bool = False) -> int:
+    """Переключить снимки со старых файлов на новые (или обратно). Ищем по точному
+    имени витринного файла: снимок, который владелец успел заменить или удалить,
+    не найдётся и останется как есть. Возвращает число переключённых снимков."""
+    changed = 0
+    for row in rows:
+        src, dst = (row["new"], row["old"]) if reverse else (row["old"], row["new"])
+        changed += ProductPhoto.objects.filter(image=src["image"]).update(
+            image=dst["image"], card=dst["card"], thumb=dst["thumb"], fit=dst["fit"]
+        )
+    return changed
