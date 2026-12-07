@@ -12,6 +12,14 @@
 #   WhatsApp  — CALLMEBOT_PHONE + CALLMEBOT_APIKEY (callmebot.com)
 #   Telegram  — TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
 # Проверить каналы вручную: Actions → Uptime → Run workflow → test=true.
+#
+# РАСПИСАНИЕ — ЦЕПОЧКА, А НЕ CRON (PITFALLS «GitHub cron на публичном репо»):
+# cron "*/5" GitHub на деле запускал раз в 6–9 часов. Поэтому каждый запуск сам
+# проверяет всё каждые 5 минут ~55 минут, а в конце запускает следующий
+# (workflow_dispatch от GITHUB_TOKEN разрешён — цепочка не рвётся). Последнее
+# состояние передаётся следующему звену во входе prev. Cron оставлен как
+# «реаниматор»: если цепочка всё же оборвётся, первый же плановый запуск её
+# поднимет. concurrency держит не больше одного живого звена.
 name: Uptime
 
 on:
@@ -23,9 +31,13 @@ on:
         description: "Отправить тестовое сообщение во все каналы"
         type: boolean
         default: false
+      prev:
+        description: "Служебное: состояние прошлого звена цепочки (up/down)"
+        type: string
+        default: ""
 
 permissions:
-  actions: read
+  actions: write
   contents: read
 
 concurrency:
@@ -35,10 +47,20 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 75
     steps:
-      - name: Check services
-        id: check
+      - name: Watch services (every 5 min, ~55 min)
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST: ${{ inputs.test }}
+          PREV_INPUT: ${{ inputs.prev }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          CALLMEBOT_PHONE: ${{ secrets.CALLMEBOT_PHONE }}
+          CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -u
           declare -A TARGETS=(
@@ -51,81 +73,91 @@ jobs:
             # уже после 06:00 по Якутску, а вчерашнего дня нет. Иначе всегда 200.
             ["1С: итоги дня"]="https://api.mata-club.ru/v1/integrations/1c/daily/status"
           )
-          down=()
-          for name in "${!TARGETS[@]}"; do
-            url="${TARGETS[$name]}"
-            ok=0
-            # Три попытки с паузой: один сетевой сбой между GitHub и сервером
-            # — ещё не падение.
-            for attempt in 1 2 3; do
-              code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$url" || echo 000)
-              if [ "$code" = 200 ]; then ok=1; break; fi
-              sleep 15
+
+          check_all() {  # → STATE=up|down, DOWN="имя (код), …"
+            local down=() name url code ok attempt
+            for name in "${!TARGETS[@]}"; do
+              url="${TARGETS[$name]}"; ok=0
+              # Три попытки с паузой: один сетевой сбой между GitHub и сервером
+              # — ещё не падение.
+              for attempt in 1 2 3; do
+                code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$url" || echo 000)
+                if [ "$code" = 200 ]; then ok=1; break; fi
+                sleep 15
+              done
+              if [ $ok = 1 ]; then echo "OK    $name"; else echo "DOWN  $name ($url → $code)"; down+=("$name ($code)"); fi
             done
-            if [ $ok = 1 ]; then echo "OK    $name"; else echo "DOWN  $name ($url → $code)"; down+=("$name ($code)"); fi
-          done
-          if [ ${#down[@]} -gt 0 ]; then
-            echo "down=$(IFS=', '; echo "${down[*]}")" >> "$GITHUB_OUTPUT"
-            echo "state=down" >> "$GITHUB_OUTPUT"
-          else
-            echo "state=up" >> "$GITHUB_OUTPUT"
+            if [ ${#down[@]} -gt 0 ]; then STATE=down; DOWN=$(IFS=', '; echo "${down[*]}"); else STATE=up; DOWN=""; fi
+          }
+
+          notify() {
+            local msg="$1" sent=0
+            echo "→ $msg"
+            if [ -n "$NTFY_TOPIC" ]; then
+              curl -fsS -m 20 -H "Title: МАТА мониторинг" -H "Priority: high" \
+                   -d "$msg" "https://ntfy.sh/$NTFY_TOPIC" >/dev/null && { echo "ntfy: ok"; sent=1; } || echo "ntfy: FAIL"
+            fi
+            if [ -n "$CALLMEBOT_PHONE" ] && [ -n "$CALLMEBOT_APIKEY" ]; then
+              curl -fsS -m 30 -G "https://api.callmebot.com/whatsapp.php" \
+                   --data-urlencode "phone=$CALLMEBOT_PHONE" --data-urlencode "text=$msg" \
+                   --data-urlencode "apikey=$CALLMEBOT_APIKEY" >/dev/null && { echo "whatsapp: ok"; sent=1; } || echo "whatsapp: FAIL"
+            fi
+            if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+              curl -fsS -m 20 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                   --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$msg" >/dev/null \
+                   && { echo "telegram: ok"; sent=1; } || echo "telegram: FAIL"
+            fi
+            [ $sent = 1 ] || echo "Ни один канал не подключён — осталось только письмо GitHub о красном запуске."
+          }
+
+          if [ "$TEST" = "true" ]; then
+            check_all
+            notify "Проверка тревог МАТА: канал работает. Сейчас: ${STATE}${DOWN:+ — $DOWN}"
+            echo "state=$STATE" >> "$GITHUB_OUTPUT"; echo "down=$DOWN" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-      - name: Previous result
-        id: prev
+          # Состояние до этого звена: из цепочки (prev) или, если звено поднял
+          # cron, — исход последнего завершённого запуска (красный = было down).
+          prev="$PREV_INPUT"
+          if [ -z "$prev" ]; then
+            c=$(gh api "repos/${{ github.repository }}/actions/workflows/uptime.yml/runs?status=completed&per_page=5" \
+                  --jq '[.workflow_runs[] | select(.conclusion=="success" or .conclusion=="failure")][0].conclusion // "success"' 2>/dev/null || echo success)
+            [ "$c" = failure ] && prev=down || prev=up
+          fi
+          echo "Состояние до запуска: $prev"
+
+          started=$(date +%s)
+          while :; do
+            echo "── $(date -u +%H:%M:%S) UTC"
+            check_all
+            if [ "$STATE" = down ] && [ "$prev" = up ]; then
+              notify "🔴 УПАЛО: $DOWN. Проверка из GitHub, 3 попытки. $RUN_URL"
+            elif [ "$STATE" = up ] && [ "$prev" = down ]; then
+              notify "🟢 Восстановилось: МАТА и Pareta отвечают."
+            fi
+            prev=$STATE
+            elapsed=$(( $(date +%s) - started ))
+            [ $elapsed -ge 3300 ] && break        # ~55 мин — пора передать эстафету
+            sleep $(( 300 - elapsed % 300 ))      # следующий замер через 5 мин от старта
+          done
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+          echo "down=$DOWN" >> "$GITHUB_OUTPUT"
+
+      - name: Start next link of the chain
+        if: ${{ always() && inputs.test != true }}
         env:
           GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.watch.outputs.state }}
         run: |
-          # Исход последнего ЗАВЕРШЁННОГО планового запуска (не текущего).
-          prev=$(gh api "repos/${{ github.repository }}/actions/workflows/uptime.yml/runs?status=completed&per_page=1&event=schedule" \
-                   --jq '.workflow_runs[0].conclusion // "success"' 2>/dev/null || echo success)
-          echo "Предыдущий исход: $prev"
-          echo "prev=$prev" >> "$GITHUB_OUTPUT"
-
-      - name: Notify
-        env:
-          STATE: ${{ steps.check.outputs.state }}
-          DOWN: ${{ steps.check.outputs.down }}
-          PREV: ${{ steps.prev.outputs.prev }}
-          TEST: ${{ inputs.test }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          CALLMEBOT_PHONE: ${{ secrets.CALLMEBOT_PHONE }}
-          CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -u
-          msg=""
-          if [ "$TEST" = "true" ]; then
-            msg="Проверка тревог МАТА: канал работает. Сейчас: ${STATE}${DOWN:+ — $DOWN}"
-          elif [ "$STATE" = down ] && [ "$PREV" = success ]; then
-            msg="🔴 УПАЛО: $DOWN. Проверка из GitHub, 3 попытки. $RUN_URL"
-          elif [ "$STATE" = up ] && [ "$PREV" = failure ]; then
-            msg="🟢 Восстановилось: МАТА и Pareta отвечают."
-          fi
-          if [ -z "$msg" ]; then echo "Состояние не изменилось ($PREV → $STATE) — молчу."; exit 0; fi
-          echo "$msg"
-          sent=0
-          if [ -n "$NTFY_TOPIC" ]; then
-            curl -fsS -m 20 -H "Title: МАТА мониторинг" -H "Priority: high" \
-                 -d "$msg" "https://ntfy.sh/$NTFY_TOPIC" >/dev/null && { echo "ntfy: ok"; sent=1; } || echo "ntfy: FAIL"
-          fi
-          if [ -n "$CALLMEBOT_PHONE" ] && [ -n "$CALLMEBOT_APIKEY" ]; then
-            curl -fsS -m 30 -G "https://api.callmebot.com/whatsapp.php" \
-                 --data-urlencode "phone=$CALLMEBOT_PHONE" --data-urlencode "text=$msg" \
-                 --data-urlencode "apikey=$CALLMEBOT_APIKEY" >/dev/null && { echo "whatsapp: ok"; sent=1; } || echo "whatsapp: FAIL"
-          fi
-          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            curl -fsS -m 20 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-                 --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=$msg" >/dev/null \
-                 && { echo "telegram: ok"; sent=1; } || echo "telegram: FAIL"
-          fi
-          [ $sent = 1 ] || echo "Ни один канал не подключён — осталось только письмо GitHub о красном запуске."
+          # Следующее звено встанет в очередь (concurrency) и стартует, как только
+          # закончится это. Не вышло — поднимет cron.
+          gh workflow run uptime.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" \
+            -f prev="${STATE:-}" && echo "Следующее звено запущено" || echo "::warning::Цепочка не продолжена — поднимет cron"
 
       - name: Fail when down
-        if: steps.check.outputs.state == 'down'
+        if: steps.watch.outputs.state == 'down'
         run: |
-          # Красный запуск = письмо от GitHub и опора для «восстановилось» в следующий раз.
-          echo "Недоступно: ${{ steps.check.outputs.down }}"
+          # Красный запуск = письмо от GitHub и опора для «было down», если звено поднимет cron.
+          echo "Недоступно: ${{ steps.watch.outputs.down }}"
           exit 1
